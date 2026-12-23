@@ -122,9 +122,11 @@ export interface AnalysisReport {
 
 export interface VideoMirrorStatus {
   installed: boolean;
+  is_gui_app?: boolean;
   binary_path?: string | null;
   expected_dir: string;
   running: boolean;
+  external_running?: boolean;
   server_name: string;
   pid?: number | null;
   logs: string[];
@@ -133,10 +135,85 @@ export interface VideoMirrorStatus {
   error?: string;
 }
 
+export interface RemoteControlStatus {
+  supported: boolean;
+  helper_running: boolean;
+  advertising: boolean;
+  advertisement_status: string;
+  pc_name: string;
+  connected_clients: number;
+  connected: boolean;
+  last_error?: string | null;
+  events: string[];
+  pairing_steps: string[];
+}
+
+export interface CaptureWindowSource {
+  id: string;
+  name: string;
+}
+
 export interface McpConfigData {
   server_name: string;
   python_executable: string;
   mcp_json: Record<string, any>;
   codex_toml: string;
   tools: { name: string; desc: string }[];
+}
+
+export interface ScreenTimeAppEntry {
+  app_name: string;
+  bundle_id?: string | null;
+  category: string;
+  minutes: number;
+  formatted: string;
+  share_pct: number;
+  location?: AppLocation | null;
+}
+
+export interface ScreenTimeCategoryEntry {
+  category: string;
+  minutes: number;
+  formatted: string;
+  share_pct: number;
+}
+
+export interface ScreenTimeDailyEntry {
+  date: string;
+  minutes: number;
+  formatted: string;
+}
+
+export interface ScreenTimeInsight {
+  kind: 'promote' | 'focus' | string;
+  title: string;
+  detail: string;
+}
+
+export interface ScreenTimeReport {
+  udid: string;
+  days: number;
+  using_demo_data: boolean;
+  total_minutes: number;
+  total_formatted: string;
+  daily_average_minutes: number;
+  daily_average_formatted: string;
+  sources: {
+    icloud_path: string;
+    icloud_exists: boolean;
+    icloud_events_count: number;
+    stored_entries_count: number;
+  };
+  top_apps: ScreenTimeAppEntry[];
+  by_category: ScreenTimeCategoryEntry[];
+  daily_totals: ScreenTimeDailyEntry[];
+  insights: ScreenTimeInsight[];
+  shortcuts_guide: string[];
+}
+
+export interface ScreenTimeImportEntry {
+  app_name: string;
+  bundle_id?: string | null;
+  minutes: number;
+  date?: string | null;
 }

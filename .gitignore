@@ -19,12 +19,14 @@ _SILINECEK/
 *.spec
 
 # Private local device backups & personal context
-backups/*.json
+backups/
+screen_time/
+*.jsonl
 KONTEKST.md
 
 # Local optional tools & secrets
-tools/uxplay/*.exe
-tools/uxplay/*.dll
+tools/uxplay/
+backend/src/phon_designer/bin/
 .env
 .env.*
 *.pem

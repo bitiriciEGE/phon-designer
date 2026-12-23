@@ -6,6 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 
+import httpx
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -23,7 +24,7 @@ def _setup_client(tmp_path: Path, monkeypatch) -> TestClient:
     monkeypatch.setattr(api_server, "backup_manager", bm)
     monkeypatch.setattr(api_server, "bridge", bridge)
     monkeypatch.setattr(api_server, "_SESSION_TOKEN", TEST_TOKEN)
-    return TestClient(api_server.app)
+    return TestClient(api_server.app, base_url="http://127.0.0.1")
 
 
 def test_api_security_auth_and_host_checks(tmp_path: Path, monkeypatch):
@@ -160,3 +161,32 @@ def test_mcp_tools_demo_auto_backup(tmp_path: Path, monkeypatch):
         assert "Yapay Zeka" in restored["diff"]["removed_folders"]
 
     asyncio.run(run())
+
+
+def test_health_proof_never_reveals_token(tmp_path: Path, monkeypatch):
+    client = _setup_client(tmp_path, monkeypatch)
+    nonce = "n" * 32
+    res = client.get("/api/health", params={"nonce": nonce})
+    assert res.json()["proof"] == api_server.health_proof(TEST_TOKEN, nonce)
+    assert TEST_TOKEN not in res.text
+    assert "proof" not in client.get("/api/health").json()
+    assert client.get("/api/health", params={"nonce": "short"}).status_code == 422
+
+
+def test_mcp_does_not_send_token_to_impostor(monkeypatch):
+    sent: list[str] = []
+
+    def impostor(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        assert TEST_TOKEN not in str(request.headers) + str(request.url)
+        return httpx.Response(200, json={"status": "ok", "proof": "forged"})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setenv("PHON_API_TOKEN", TEST_TOKEN)
+    monkeypatch.setattr(
+        mcp_server.httpx,
+        "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(impostor), **kw),
+    )
+    asyncio.run(mcp_server._notify_ui("layout_updated"))
+    assert sent == ["/api/health"]

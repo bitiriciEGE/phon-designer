@@ -47,3 +47,13 @@ def get_uxplay_dir() -> Path:
 
 def get_runtime_state_file() -> Path:
     return get_cache_dir() / "runtime.json"
+
+
+def get_screen_time_dir() -> Path:
+    d = get_data_dir() / "screen_time"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_default_icloud_log_path() -> Path:
+    return Path.home() / "iCloudDrive" / "PhonDesigner" / "screen_time.jsonl"

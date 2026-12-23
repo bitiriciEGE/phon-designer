@@ -1,19 +1,22 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
+  AlertTriangle,
   Archive,
   CheckCircle2,
+  Clock,
   Loader2,
   MonitorPlay,
   Plug,
   RefreshCw,
   Save,
   Smartphone,
+  Sparkles,
   Undo2,
   Usb,
   Wifi,
-  AlertTriangle,
 } from 'lucide-react';
-import { api, getWsUrl, initApiClient } from './lib/api';
+import { api, getWsUrl, initApiClient, wallpaperUrl } from './lib/api';
 import type {
   AnalysisReport,
   AppInfo,
@@ -27,10 +30,15 @@ import { AppCatalog } from './components/AppCatalog';
 import { VideoMirrorTab } from './components/VideoMirrorTab';
 import { BackupPanel } from './components/BackupPanel';
 import { McpPanel } from './components/McpPanel';
+import { ScreenTimePanel } from './components/ScreenTimePanel';
 
-type Tab = 'mirror' | 'video' | 'backups' | 'mcp';
+type Tab = 'mirror' | 'screentime' | 'video' | 'backups' | 'mcp';
+
+// Critically damped default UI spring (Apple Design SKILL.md §4: bounce: 0, duration: 0.34)
+const CRITICALLY_DAMPED = { type: 'spring' as const, bounce: 0, duration: 0.34 };
 
 export default function App() {
+  const prefersReduced = useReducedMotion();
   const [tab, setTab] = useState<Tab>('mirror');
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [selectedUdid, setSelectedUdid] = useState<string>('');
@@ -48,15 +56,26 @@ export default function App() {
   const [toast, setToast] = useState<{ kind: 'ok' | 'err' | 'info'; text: string } | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [clientReady, setClientReady] = useState(false);
+  const [ambientWallpaper, setAmbientWallpaper] = useState(true);
+  const [ambientWpFailed, setAmbientWpFailed] = useState(false);
+  const [screenTimeRefresh, setScreenTimeRefresh] = useState(0);
 
   const selectedUdidRef = useRef(selectedUdid);
   selectedUdidRef.current = selectedUdid;
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const sendWs = useCallback((payload: Record<string, any>) => {
+    const sock = wsRef.current;
+    if (sock && sock.readyState === WebSocket.OPEN) {
+      sock.send(JSON.stringify(payload));
+    }
+  }, []);
 
   const showToast = useCallback((kind: 'ok' | 'err' | 'info', text: string) => {
     setToast({ kind, text });
     setTimeout(() => {
       setToast((prev) => (prev?.text === text ? null : prev));
-    }, 4500);
+    }, 4200);
   }, []);
 
   const loadDevices = useCallback(async () => {
@@ -64,7 +83,6 @@ export default function App() {
       const res = await api.listDevices(true);
       setDevices(res.devices);
       if (!selectedUdidRef.current && res.devices.length > 0) {
-        // Prefer real device over Demo
         const firstReal = res.devices.find((d) => !d.is_mock);
         setSelectedUdid((firstReal || res.devices[0]).udid);
       }
@@ -113,11 +131,11 @@ export default function App() {
 
   useEffect(() => {
     if (clientReady && selectedUdid) {
+      setAmbientWpFailed(false);
       loadDeviceState(selectedUdid, transport);
     }
   }, [clientReady, selectedUdid, transport, loadDeviceState]);
 
-  // Live WebSocket updates (when MCP agent modifies the layout)
   useEffect(() => {
     if (!clientReady) return;
     let ws: WebSocket | null = null;
@@ -127,8 +145,10 @@ export default function App() {
     const connect = () => {
       if (closed) return;
       ws = new WebSocket(getWsUrl());
+      wsRef.current = ws;
       ws.onopen = () => setWsConnected(true);
       ws.onclose = () => {
+        if (wsRef.current === ws) wsRef.current = null;
         setWsConnected(false);
         if (!closed) {
           retryTimer = setTimeout(connect, 2500);
@@ -144,6 +164,9 @@ export default function App() {
             loadDeviceState(selectedUdidRef.current, transport);
           } else if (msg.event === 'backup_created' && msg.udid === selectedUdidRef.current) {
             api.listBackups(selectedUdidRef.current).then((r) => setBackups(r.backups)).catch(() => {});
+          } else if (msg.event === 'screen_time_updated' && msg.udid === selectedUdidRef.current) {
+            setScreenTimeRefresh((n) => n + 1);
+            if (msg.message) showToast('info', msg.message);
           }
         } catch {
           // ignore
@@ -160,6 +183,11 @@ export default function App() {
   }, [clientReady, loadDeviceState, showToast, transport]);
 
   const activeDevice = devices.find((d) => d.udid === selectedUdid) || null;
+
+  const ambientWpSrc = useMemo(() => {
+    if (!clientReady || !selectedUdid) return '';
+    return wallpaperUrl(selectedUdid, transport);
+  }, [clientReady, selectedUdid, transport]);
 
   const handleUpdateLayout = (next: HomeScreenLayout) => {
     setLayout(next);
@@ -186,7 +214,7 @@ export default function App() {
       setLayout(res.layout);
       setSavedLayout(structuredClone(res.layout));
       setDirty(false);
-      showToast('ok', `Uygulandı (${res.diff.summary}). Otomatik yedek: ${res.backup.id.slice(0, 15)}`);
+      showToast('ok', `Uygulandı (${res.diff.summary})`);
       loadDeviceState(selectedUdid, transport);
     } catch (err: any) {
       showToast('err', `Uygulama hatası: ${err.message}`);
@@ -213,7 +241,6 @@ export default function App() {
     if (!layout) return;
     const next: HomeScreenLayout = structuredClone(layout);
     const existsId = `app:${app.bundle_id}`;
-    // Prevent duplicate
     next.dock = next.dock.filter((x) => x.id !== existsId);
     for (const pg of next.pages) {
       pg.items = pg.items.filter((x) => x.id !== existsId);
@@ -281,7 +308,7 @@ export default function App() {
       setLayout(res.layout);
       setDirty(true);
       setActivePageIndex(0);
-      showToast('info', `Önizleme hazır: ${res.diff.summary}. Memnunsanız "iPhone'a Uygula"ya basın.`);
+      showToast('info', `Önizleme hazır: ${res.diff.summary}`);
     } catch (err: any) {
       showToast('err', err.message);
     } finally {
@@ -294,7 +321,7 @@ export default function App() {
     setBusy(true);
     try {
       const res = await api.createBackup(selectedUdid, transport);
-      showToast('ok', `Yedek alındı: ${res.backup.id}`);
+      showToast('ok', `Yedek kaydedildi (${res.backup.id.slice(0, 15)})`);
       const b = await api.listBackups(selectedUdid);
       setBackups(b.backups);
     } catch (err: any) {
@@ -309,7 +336,7 @@ export default function App() {
     setBusy(true);
     try {
       const res = await api.restoreBackup(selectedUdid, backupId, transport);
-      showToast('ok', `Geri yüklendi (${res.diff.summary}). Güvenlik yedeği alındı.`);
+      showToast('ok', `Geri yüklendi (${res.diff.summary})`);
       await loadDeviceState(selectedUdid, transport);
     } catch (err: any) {
       showToast('err', err.message);
@@ -318,242 +345,360 @@ export default function App() {
     }
   };
 
+  const navItems: [Tab, string, React.ComponentType<{ className?: string }>][] = [
+    ['mirror', 'Ana Ekran', Smartphone],
+    ['screentime', 'Ekran Süresi', Clock],
+    ['video', 'Canlı Kontrol', MonitorPlay],
+    ['backups', 'Yedekler', Archive],
+    ['mcp', 'MCP', Plug],
+  ];
+
+  const transportOptions: [TransportMode, string][] = [
+    ['auto', 'Oto'],
+    ['usb', 'USB'],
+    ['wifi', 'Wi-Fi'],
+  ];
+
+  const springTransition = prefersReduced ? { duration: 0.14 } : CRITICALLY_DAMPED;
+
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#09090d] text-zinc-100">
-      {/* Top Bar */}
-      <header className="h-15 shrink-0 border-b border-zinc-800/80 bg-zinc-950/90 px-4 flex items-center justify-between gap-3">
-        {/* Brand */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-sky-500/20">
-            <Smartphone className="w-4 h-4 text-white" />
-          </div>
-          <div>
-            <div className="text-sm font-bold tracking-tight leading-none">Phon Designer</div>
-            <div className="text-[10px] text-zinc-400 flex items-center gap-1 mt-0.5">
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${wsConnected ? 'bg-emerald-400' : 'bg-amber-400'}`}
-              />
-              {wsConnected ? 'Canlı MCP Senkron' : 'Bağlanıyor...'}
-            </div>
-          </div>
-        </div>
-
-        {/* Device & Transport Controls */}
-        <div className="flex items-center gap-2 min-w-0">
-          <select
-            value={selectedUdid}
-            onChange={(e) => setSelectedUdid(e.target.value)}
-            className="bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-sky-500 max-w-[230px]"
-          >
-            {devices.map((d) => (
-              <option key={d.udid} value={d.udid}>
-                {d.name} ({d.transports.join(' + ')}) · iOS {d.ios_version}
-              </option>
-            ))}
-          </select>
-
-          {activeDevice && !activeDevice.is_mock && (
-            <>
-              <div className="flex items-center rounded-xl bg-zinc-900 border border-zinc-800 p-0.5 text-[11px]">
-                {(
-                  [
-                    ['auto', 'Oto'],
-                    ['usb', 'USB'],
-                    ['wifi', 'Wi-Fi'],
-                  ] as [TransportMode, string][]
-                ).map(([m, label]) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setTransport(m)}
-                    className={`px-2 py-1 rounded-lg transition flex items-center gap-1 ${
-                      transport === m ? 'bg-zinc-100 text-zinc-950 font-semibold' : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    {m === 'usb' && <Usb className="w-3 h-3" />}
-                    {m === 'wifi' && <Wifi className="w-3 h-3" />}
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              {activeDevice.transports.includes('USB') && !activeDevice.wifi_enabled && (
-                <button
-                  type="button"
-                  onClick={handleEnableWifi}
-                  disabled={busy}
-                  className="px-2.5 py-1.5 rounded-xl bg-sky-500/15 border border-sky-500/30 text-sky-300 hover:bg-sky-500/25 text-[11px] font-medium flex items-center gap-1.5 transition"
-                >
-                  <Wifi className="w-3.5 h-3.5" />
-                  Wi-Fi Aç
-                </button>
-              )}
-
-              {activeDevice.wifi_enabled && (
-                <span
-                  title="Kablosuz Wi-Fi bağlantısı aktif"
-                  className="px-2 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10.5px] flex items-center gap-1"
-                >
-                  <Wifi className="w-3 h-3" />
-                  Wi-Fi Hazır
-                </span>
-              )}
-            </>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              loadDevices();
-              if (selectedUdid) loadDeviceState(selectedUdid, transport);
-            }}
-            className="p-2 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-300 hover:bg-zinc-800 transition"
-            title="Yenile"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-
-        {/* Navigation Tabs */}
-        <nav className="flex items-center gap-1 bg-zinc-900 border border-zinc-800 rounded-xl p-1 text-xs shrink-0">
-          {(
-            [
-              ['mirror', 'Ana Ekran', Smartphone],
-              ['video', 'Canlı Video', MonitorPlay],
-              ['backups', 'Yedekler', Archive],
-              ['mcp', 'MCP', Plug],
-            ] as [Tab, string, React.ComponentType<{ className?: string }>][]
-          ).map(([t, label, Icon]) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => setTab(t)}
-              className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition ${
-                tab === t ? 'bg-zinc-100 text-zinc-950 font-semibold' : 'text-zinc-400 hover:text-zinc-100'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              {label}
-            </button>
-          ))}
-        </nav>
-      </header>
-
-      {/* Dirty / Apply Bar */}
-      {dirty && tab === 'mirror' && (
-        <div className="bg-amber-500/12 border-b border-amber-500/30 px-4 py-2 flex items-center justify-between gap-4 text-xs">
-          <div className="flex items-center gap-2 text-amber-200">
-            <AlertTriangle className="w-4 h-4 shrink-0" />
-            Kaydedilmemiş ana ekran değişiklikleri var. Uyguladığınızda önce otomatik yedek alınacaktır.
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleDiscard}
-              disabled={busy}
-              className="px-3 py-1.5 rounded-lg bg-zinc-900 border border-zinc-700 text-zinc-200 hover:bg-zinc-800 flex items-center gap-1.5"
-            >
-              <Undo2 className="w-3.5 h-3.5" />
-              Vazgeç
-            </button>
-            <button
-              type="button"
-              onClick={handleApply}
-              disabled={busy}
-              className="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold flex items-center gap-1.5 shadow-lg shadow-emerald-500/20"
-            >
-              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-              iPhone'a Uygula (Yedekli)
-            </button>
-          </div>
-        </div>
+    <div className="relative h-screen w-screen overflow-hidden flex flex-col apple-canvas">
+      {/* Restrained, subtle wallpaper tint (§12 Restraint: keep focus on the content, not busy aurora) */}
+      {ambientWallpaper && ambientWpSrc && !ambientWpFailed && (
+        <img
+          src={ambientWpSrc}
+          alt=""
+          aria-hidden="true"
+          onError={() => setAmbientWpFailed(true)}
+          className="pointer-events-none select-none fixed inset-0 w-full h-full object-cover scale-125 blur-[120px] opacity-[0.15] saturate-125 transition-opacity duration-500"
+        />
       )}
 
-      {/* Main Content */}
-      <main className="flex-1 min-h-0 overflow-hidden">
-        {tab === 'mirror' && (
-          <div className="h-full grid grid-cols-1 lg:grid-cols-[440px_1fr] gap-4 p-4 overflow-y-auto lg:overflow-hidden">
-            <div className="flex items-center justify-center min-h-0">
-              {loading && !layout ? (
-                <div className="flex flex-col items-center gap-3 text-zinc-400 text-xs">
-                  <Loader2 className="w-6 h-6 animate-spin text-sky-400" />
-                  iPhone ana ekranı okunuyor...
+      {/* Unified Floating Translucent Toolbar (§12 Translucent chrome, §16 Clear Wayfinding) */}
+      <header className="relative z-30 shrink-0 px-5 pt-3.5 pb-2">
+        <div className="apple-toolbar rounded-2xl px-3.5 py-2 flex items-center justify-between gap-3 flex-wrap xl:flex-nowrap">
+          {/* Brand & Live Status */}
+          <div className="flex items-center gap-2.5 pl-0.5 shrink-0">
+            <div className="w-8 h-8 rounded-[10px] bg-[#0a84ff] flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.32),0_3px_10px_rgba(10,132,255,0.35)]">
+              <Smartphone className="w-4 h-4 text-white" />
+            </div>
+            <div>
+              <div className="text-[13.5px] type-title text-white leading-none">Phon Designer</div>
+              <div className="type-caption text-[10.5px] text-white/55 flex items-center gap-1.5 mt-0.5">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    wsConnected ? 'bg-[#30d158]' : 'bg-[#ff9f0a]'
+                  }`}
+                />
+                {wsConnected ? 'MCP Senkron' : 'Bağlanıyor'}
+              </div>
+            </div>
+          </div>
+
+          {/* Center: Sliding Spring Navigation (§3 Interruptible shared-layout spring) */}
+          <nav
+            aria-label="Ana bölümler"
+            className="apple-segmented rounded-xl p-1 flex items-center gap-0.5 text-xs shrink-0"
+          >
+            {navItems.map(([key, label, Icon]) => {
+              const active = tab === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setTab(key)}
+                  className={`relative px-3.5 py-1.5 rounded-[9px] font-medium flex items-center gap-1.5 transition-colors select-none ${
+                    active ? 'text-white' : 'text-white/60 hover:text-white/90'
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="main-nav-thumb"
+                      transition={springTransition}
+                      className="absolute inset-0 rounded-[9px] apple-segmented-thumb"
+                    />
+                  )}
+                  <Icon className="relative z-10 w-3.5 h-3.5" />
+                  <span className="relative z-10">{label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Right: Device & Transport Controls grouped directly together (§16 Grouping & Mapping) */}
+          <div className="flex items-center gap-2 min-w-0">
+            <select
+              value={selectedUdid}
+              onChange={(e) => setSelectedUdid(e.target.value)}
+              aria-label="Bağlı iPhone seçimi"
+              className="apple-input rounded-xl px-3 py-1.5 text-xs max-w-[225px] cursor-pointer"
+            >
+              {devices.map((d) => (
+                <option key={d.udid} value={d.udid}>
+                  {d.name} ({d.transports.join(' + ')}) · iOS {d.ios_version}
+                </option>
+              ))}
+            </select>
+
+            {activeDevice && !activeDevice.is_mock && (
+              <>
+                <div className="apple-segmented rounded-xl p-0.5 flex items-center text-[11px]">
+                  {transportOptions.map(([m, label]) => {
+                    const active = transport === m;
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setTransport(m)}
+                        className={`relative px-2.5 py-1 rounded-[9px] font-medium flex items-center gap-1 transition-colors select-none ${
+                          active ? 'text-white' : 'text-white/55 hover:text-white/85'
+                        }`}
+                      >
+                        {active && (
+                          <motion.span
+                            layoutId="transport-thumb"
+                            transition={springTransition}
+                            className="absolute inset-0 rounded-[9px] apple-segmented-thumb"
+                          />
+                        )}
+                        {m === 'usb' && <Usb className="relative z-10 w-3 h-3" />}
+                        {m === 'wifi' && <Wifi className="relative z-10 w-3 h-3" />}
+                        <span className="relative z-10">{label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
-              ) : layout ? (
-                <PhoneMirror
+
+                {activeDevice.transports.includes('USB') && !activeDevice.wifi_enabled && (
+                  <button
+                    type="button"
+                    onClick={handleEnableWifi}
+                    disabled={busy}
+                    className="apple-btn-blue rounded-xl px-2.5 py-1.5 text-[11px] font-medium flex items-center gap-1.5"
+                  >
+                    <Wifi className="w-3.5 h-3.5" />
+                    Wi-Fi Aç
+                  </button>
+                )}
+
+                {activeDevice.wifi_enabled && (
+                  <span
+                    title="Kablosuz Wi-Fi eşitleme hazır"
+                    className="type-caption px-2.5 py-1 rounded-lg bg-[#30d158]/14 border border-[#30d158]/30 text-[#66e687] font-medium flex items-center gap-1"
+                  >
+                    <Wifi className="w-3 h-3" />
+                    Wi-Fi
+                  </span>
+                )}
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setAmbientWallpaper((v) => !v)}
+              className={`w-8 h-8 rounded-xl flex items-center justify-center transition ${
+                ambientWallpaper
+                  ? 'apple-btn text-white'
+                  : 'text-white/40 hover:text-white/75 hover:bg-white/5'
+              }`}
+              title="Duvar kağıdı ortam yansıması"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                loadDevices();
+                if (selectedUdid) loadDeviceState(selectedUdid, transport);
+              }}
+              className="w-8 h-8 rounded-xl apple-btn flex items-center justify-center"
+              title="Cihazı yenile"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content Area — zero layout shift when dirty */}
+      <main className="relative z-10 flex-1 min-h-0 overflow-hidden">
+        <AnimatePresence mode="wait" initial={false}>
+          {tab === 'mirror' && (
+            <motion.div
+              key="mirror"
+              initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={prefersReduced ? { opacity: 0 } : { opacity: 0, y: -4 }}
+              transition={{ duration: 0.16, ease: 'easeOut' }}
+              className="h-full grid grid-cols-1 lg:grid-cols-[430px_1fr] gap-5 px-5 pt-2 pb-5 overflow-y-auto lg:overflow-hidden"
+            >
+              <div className="flex items-center justify-center min-h-0">
+                {loading && !layout ? (
+                  <div className="apple-panel rounded-3xl px-8 py-7 flex flex-col items-center gap-3 text-white/70 text-xs">
+                    <Loader2 className="w-5 h-5 animate-spin text-[#0a84ff]" />
+                    Ana ekran okunuyor…
+                  </div>
+                ) : layout ? (
+                  <PhoneMirror
+                    udid={selectedUdid}
+                    transport={transport}
+                    layout={layout}
+                    activePageIndex={activePageIndex}
+                    onChangePage={setActivePageIndex}
+                    onUpdateLayout={handleUpdateLayout}
+                    onOpenFolderChange={setOpenFolderId}
+                  />
+                ) : (
+                  <div className="apple-panel rounded-2xl px-5 py-3 text-xs text-white/60">
+                    Bağlı bir iPhone seçin.
+                  </div>
+                )}
+              </div>
+
+              <div className="min-h-0 h-full">
+                <AppCatalog
                   udid={selectedUdid}
                   transport={transport}
-                  layout={layout}
-                  activePageIndex={activePageIndex}
-                  onChangePage={setActivePageIndex}
-                  onUpdateLayout={handleUpdateLayout}
-                  onOpenFolderChange={setOpenFolderId}
+                  apps={apps}
+                  analysis={analysis}
+                  activeFolderOpen={Boolean(openFolderId)}
+                  onAddAppToPage={handleAddAppToPage}
+                  onAddAppToOpenFolder={handleAddAppToOpenFolder}
+                  onAutoOrganizePreview={handleAutoOrganizePreview}
+                  busy={busy}
                 />
-              ) : (
-                <div className="text-xs text-zinc-500">Cihaz seçin.</div>
-              )}
-            </div>
+              </div>
+            </motion.div>
+          )}
 
-            <div className="min-h-0 h-full">
-              <AppCatalog
+          {tab === 'screentime' && (
+            <motion.div
+              key="screentime"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              className="h-full overflow-y-auto scroll-fade-y"
+            >
+              <ScreenTimePanel
                 udid={selectedUdid}
                 transport={transport}
                 apps={apps}
-                analysis={analysis}
-                activeFolderOpen={Boolean(openFolderId)}
-                onAddAppToPage={handleAddAppToPage}
-                onAddAppToOpenFolder={handleAddAppToOpenFolder}
-                onAutoOrganizePreview={handleAutoOrganizePreview}
+                refreshKey={screenTimeRefresh}
+                onNotify={showToast}
+              />
+            </motion.div>
+          )}
+
+          {tab === 'video' && (
+            <motion.div
+              key="video"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              className="h-full overflow-y-auto lg:overflow-hidden"
+            >
+              <VideoMirrorTab sendWs={sendWs} onNotify={showToast} />
+            </motion.div>
+          )}
+
+          {tab === 'backups' && (
+            <motion.div
+              key="backups"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              className="h-full overflow-y-auto scroll-fade-y"
+            >
+              <BackupPanel
+                backups={backups}
+                udid={selectedUdid}
+                onCreateBackup={handleCreateBackup}
+                onRestoreBackup={handleRestoreBackup}
                 busy={busy}
               />
-            </div>
-          </div>
-        )}
+            </motion.div>
+          )}
 
-        {tab === 'video' && (
-          <div className="h-full overflow-y-auto">
-            <VideoMirrorTab />
-          </div>
-        )}
-
-        {tab === 'backups' && (
-          <div className="h-full overflow-y-auto">
-            <BackupPanel
-              backups={backups}
-              udid={selectedUdid}
-              onCreateBackup={handleCreateBackup}
-              onRestoreBackup={handleRestoreBackup}
-              busy={busy}
-            />
-          </div>
-        )}
-
-        {tab === 'mcp' && (
-          <div className="h-full overflow-y-auto">
-            <McpPanel />
-          </div>
-        )}
+          {tab === 'mcp' && (
+            <motion.div
+              key="mcp"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              className="h-full overflow-y-auto scroll-fade-y"
+            >
+              <McpPanel />
+            </motion.div>
+          )}
+        </AnimatePresence>
       </main>
 
-      {/* Toast Notification */}
-      {toast && (
-        <div
-          className={`fixed bottom-4 right-4 z-50 max-w-md rounded-xl border px-4 py-3 shadow-2xl text-xs flex items-center gap-2.5 backdrop-blur-xl ${
-            toast.kind === 'ok'
-              ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-100'
-              : toast.kind === 'err'
-                ? 'bg-rose-950/90 border-rose-500/40 text-rose-100'
-                : 'bg-sky-950/90 border-sky-500/40 text-sky-100'
-          }`}
-        >
-          {toast.kind === 'ok' ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          ) : (
-            <AlertTriangle className="w-4 h-4 shrink-0" />
-          )}
-          <span>{toast.text}</span>
-        </div>
-      )}
+      {/* Floating Bottom Commit Bar (§16 Agency: easy undo + zero layout shift!) */}
+      <AnimatePresence>
+        {dirty && tab === 'mirror' && (
+          <motion.div
+            initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 20, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 16, scale: 0.97 }}
+            transition={springTransition}
+            className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 apple-toolbar rounded-2xl px-4 py-2.5 flex items-center gap-4 text-xs"
+          >
+            <div className="flex items-center gap-2 text-white/90">
+              <span className="w-2 h-2 rounded-full bg-[#ff9f0a]" />
+              <span className="font-medium">Uygulanmamış düzen değişiklikleri</span>
+              <span className="text-white/50 hidden sm:inline">· Otomatik yedek alınır</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDiscard}
+                disabled={busy}
+                className="apple-btn rounded-xl px-3 py-1.5 text-xs font-medium flex items-center gap-1.5"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                Geri Al
+              </button>
+              <button
+                type="button"
+                onClick={handleApply}
+                disabled={busy}
+                className="apple-btn-green rounded-xl px-4 py-1.5 text-xs font-semibold flex items-center gap-1.5"
+              >
+                {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                iPhone’a Uygula
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Floating Spring Toast (§12 Materialize, don't just fade) */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            key={toast.text}
+            initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.95 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.96 }}
+            transition={springTransition}
+            className="fixed bottom-5 right-5 z-50 max-w-sm apple-toolbar rounded-2xl px-4 py-3 text-xs flex items-center gap-2.5"
+          >
+            {toast.kind === 'ok' ? (
+              <CheckCircle2 className="w-4 h-4 text-[#30d158] shrink-0" />
+            ) : toast.kind === 'err' ? (
+              <AlertTriangle className="w-4 h-4 text-[#ff453a] shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-[#0a84ff] shrink-0" />
+            )}
+            <span className="text-white/95 leading-snug">{toast.text}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

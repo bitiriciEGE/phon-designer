@@ -2,10 +2,14 @@ import type {
   AnalysisReport,
   AppInfo,
   BackupRecord,
+  CaptureWindowSource,
   DeviceInfo,
   HomeScreenLayout,
   LayoutDiff,
   McpConfigData,
+  RemoteControlStatus,
+  ScreenTimeImportEntry,
+  ScreenTimeReport,
   TransportMode,
   VideoMirrorStatus,
 } from './types';
@@ -21,6 +25,7 @@ declare global {
         isPackaged: boolean;
       }>;
       openExternal: (url: string) => Promise<boolean>;
+      listWindows?: () => Promise<CaptureWindowSource[]>;
     };
   }
 }
@@ -142,5 +147,56 @@ export const api = {
     }),
   videoStop: () =>
     requestJson<VideoMirrorStatus>('/api/video-mirror/stop', { method: 'POST' }),
+  remoteStatus: () => requestJson<RemoteControlStatus>('/api/remote-control/status'),
+  remoteStart: () =>
+    requestJson<RemoteControlStatus>('/api/remote-control/start', { method: 'POST' }),
+  remoteStop: () =>
+    requestJson<RemoteControlStatus>('/api/remote-control/stop', { method: 'POST' }),
+  remoteAction: (action: string) =>
+    requestJson<{ ok: boolean; action: string }>('/api/remote-control/action', {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
+  remoteType: (text: string) =>
+    requestJson<{ ok: boolean; typed: number }>('/api/remote-control/type', {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    }),
   mcpConfig: () => requestJson<McpConfigData>('/api/mcp-config'),
+  getScreenTime: (udid: string, days = 7, transport: TransportMode = 'auto') =>
+    requestJson<ScreenTimeReport>(
+      `/api/devices/${encodeURIComponent(udid)}/screen-time?days=${days}&transport=${transport}`
+    ),
+  importScreenTime: (
+    udid: string,
+    entries: ScreenTimeImportEntry[],
+    transport: TransportMode = 'auto'
+  ) =>
+    requestJson<{ saved_count: number; report: ScreenTimeReport }>(
+      `/api/devices/${encodeURIComponent(udid)}/screen-time/import`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ entries, source: 'manual', transport }),
+      }
+    ),
+  ocrScreenTime: (
+    udid: string,
+    imageBase64: string,
+    date?: string,
+    transport: TransportMode = 'auto'
+  ) =>
+    requestJson<{
+      raw_lines: string[];
+      parsed_entries: ScreenTimeImportEntry[];
+      saved_count: number;
+      report: ScreenTimeReport;
+    }>(`/api/devices/${encodeURIComponent(udid)}/screen-time/ocr`, {
+      method: 'POST',
+      body: JSON.stringify({ image_base64: imageBase64, date, transport }),
+    }),
+  clearScreenTime: (udid: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/devices/${encodeURIComponent(udid)}/screen-time/clear`,
+      { method: 'POST' }
+    ),
 };

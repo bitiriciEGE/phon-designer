@@ -11,6 +11,9 @@ Security model:
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -25,6 +28,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from .backup_manager import BackupManager
+from .ble_hid_manager import BleHidManager
 from .ios_bridge import IOSBridge
 from .layout_engine import (
     analyze_homescreen,
@@ -42,9 +46,15 @@ from .models import (
     TransportMode,
 )
 from .paths import get_runtime_state_file
+from .screen_time import (
+    MAX_OCR_IMAGE_BYTES,
+    ScreenTimeStore,
+    parse_screentime_ocr_text,
+    run_windows_ocr,
+)
 from .uxplay_manager import UxPlayManager
 
-ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver", "::1"}
+ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 API_HOST = "127.0.0.1"
 API_PORT = 8765
 
@@ -58,6 +68,11 @@ def get_api_token() -> str:
         env_tok = os.environ.get("PHON_API_TOKEN", "").strip()
         _SESSION_TOKEN = env_tok if env_tok else secrets.token_urlsafe(32)
     return _SESSION_TOKEN
+
+
+def health_proof(token: str, nonce: str) -> str:
+    """Prove knowledge of the session token without revealing it."""
+    return hmac.new(token.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def _write_runtime_state(token: str) -> None:
@@ -111,7 +126,9 @@ class ConnectionHub:
 
 backup_manager = BackupManager()
 bridge = IOSBridge(backup_manager=backup_manager)
+screen_time_store = ScreenTimeStore()
 uxplay = UxPlayManager()
+ble_hid = BleHidManager()
 hub = ConnectionHub()
 
 
@@ -121,6 +138,7 @@ async def lifespan(_app: FastAPI):
     _write_runtime_state(tok)
     yield
     uxplay.stop()
+    ble_hid.shutdown()
 
 
 app = FastAPI(
@@ -208,9 +226,52 @@ class RestoreBackupBody(BaseModel):
     transport: TransportMode = "auto"
 
 
+class ScreenTimeImportEntry(BaseModel):
+    app_name: str
+    bundle_id: str | None = None
+    minutes: float
+    date: str | None = None
+
+
+class ScreenTimeImportBody(BaseModel):
+    entries: list[ScreenTimeImportEntry]
+    source: str = "manual"
+    transport: TransportMode = "auto"
+
+
+class ScreenTimeOcrBody(BaseModel):
+    image_base64: str
+    date: str | None = None
+    transport: TransportMode = "auto"
+
+
+class RemoteActionBody(BaseModel):
+    action: str
+
+
+class RemoteTypeBody(BaseModel):
+    text: str
+
+
+class RemoteMouseBody(BaseModel):
+    btn: int = 0
+    dx: int = 0
+    dy: int = 0
+    wheel: int = 0
+
+
+class RemoteKeyBody(BaseModel):
+    mod: int = 0
+    code: int = 0
+
+
 @app.get("/api/health")
-async def health() -> dict[str, Any]:
-    return {"status": "ok", "service": "phon-designer", "version": "0.1.0"}
+async def health(nonce: str | None = Query(default=None, min_length=16, max_length=128)) -> dict[str, Any]:
+    body: dict[str, Any] = {"status": "ok", "service": "phon-designer", "version": "0.1.0"}
+    if nonce:
+        # Lets local clients verify this is the real backend before sending it the token.
+        body["proof"] = health_proof(get_api_token(), nonce)
+    return body
 
 
 @app.get("/api/devices")
@@ -277,7 +338,16 @@ async def get_analysis(
             transport=transport,
             raw_state=raw_state,
         )
-        return analyze_homescreen(raw_state, apps)
+        analysis = analyze_homescreen(raw_state, apps)
+        st = screen_time_store.build_report(udid, days=7, apps=apps)
+        if st["total_minutes"] > 0:
+            analysis["screen_time_summary"] = {
+                "total_formatted": st["total_formatted"],
+                "daily_average_formatted": st["daily_average_formatted"],
+                "top_apps": st["top_apps"][:5],
+                "insights": st["insights"],
+            }
+        return analysis
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -532,6 +602,94 @@ async def restore_backup(udid: str, body: RestoreBackupBody) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.get("/api/devices/{udid}/screen-time")
+async def get_screen_time(
+    udid: str,
+    days: int = Query(default=7, ge=1, le=90),
+    transport: TransportMode = Query(default="auto"),
+) -> dict[str, Any]:
+    try:
+        try:
+            apps = await bridge.get_installed_apps(udid, include_system=False, transport=transport)
+        except Exception:
+            apps = []
+        return screen_time_store.build_report(udid, days=days, apps=apps)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/devices/{udid}/screen-time/import")
+async def import_screen_time(udid: str, body: ScreenTimeImportBody) -> dict[str, Any]:
+    try:
+        try:
+            apps = await bridge.get_installed_apps(udid, include_system=False, transport=body.transport)
+        except Exception:
+            apps = []
+        saved = screen_time_store.add_entries(
+            udid,
+            [e.model_dump() for e in body.entries],
+            source="mcp" if body.source == "mcp" else "manual",
+            apps=apps,
+        )
+        report = screen_time_store.build_report(udid, days=7, apps=apps)
+        await hub.broadcast({
+            "event": "screen_time_updated",
+            "udid": udid,
+            "message": f"Ekran Süresi güncellendi ({len(saved)} kayıt eklendi).",
+        })
+        return {"saved_count": len(saved), "saved": saved, "report": report}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/devices/{udid}/screen-time/ocr")
+async def ocr_screen_time(udid: str, body: ScreenTimeOcrBody) -> dict[str, Any]:
+    raw_b64 = body.image_base64.strip()
+    if "," in raw_b64 and raw_b64.startswith("data:image/"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    if len(raw_b64) > (MAX_OCR_IMAGE_BYTES * 4 // 3) + 1024:
+        raise HTTPException(status_code=400, detail="Görsel 10 MB sınırını aşıyor.")
+    try:
+        img_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Geçersiz base64 görsel verisi.") from exc
+    if len(img_bytes) > MAX_OCR_IMAGE_BYTES:
+        raise HTTPException(status_code=400, detail="Görsel 10 MB sınırını aşıyor.")
+
+    try:
+        lines = await asyncio.to_thread(run_windows_ocr, img_bytes)
+        try:
+            apps = await bridge.get_installed_apps(udid, include_system=False, transport=body.transport)
+        except Exception:
+            apps = []
+        parsed = parse_screentime_ocr_text(lines, apps=apps, target_date=body.date)
+        saved = screen_time_store.add_entries(udid, parsed, source="ocr", apps=apps) if parsed else []
+        report = screen_time_store.build_report(udid, days=7, apps=apps)
+        if saved:
+            await hub.broadcast({
+                "event": "screen_time_updated",
+                "udid": udid,
+                "message": f"Ekran görüntüsünden {len(saved)} uygulama süresi içe aktarıldı.",
+            })
+        return {"raw_lines": lines, "parsed_entries": parsed, "saved_count": len(saved), "report": report}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/devices/{udid}/screen-time/clear")
+async def clear_screen_time(udid: str) -> dict[str, Any]:
+    try:
+        screen_time_store.clear(udid)
+        await hub.broadcast({
+            "event": "screen_time_updated",
+            "udid": udid,
+            "message": "Kayıtlı Ekran Süresi verileri temizlendi.",
+        })
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/video-mirror/status")
 async def video_mirror_status() -> dict[str, Any]:
     return uxplay.status()
@@ -549,6 +707,58 @@ async def video_mirror_start(body: VideoMirrorStartBody | None = None) -> dict[s
 @app.post("/api/video-mirror/stop")
 async def video_mirror_stop() -> dict[str, Any]:
     return uxplay.stop()
+
+
+@app.get("/api/remote-control/status")
+async def remote_control_status() -> dict[str, Any]:
+    return ble_hid.status()
+
+
+@app.post("/api/remote-control/start")
+async def remote_control_start() -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(ble_hid.start)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/remote-control/stop")
+async def remote_control_stop() -> dict[str, Any]:
+    return await asyncio.to_thread(ble_hid.stop)
+
+
+@app.post("/api/remote-control/action")
+async def remote_control_action(body: RemoteActionBody) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(ble_hid.send_action, body.action)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/remote-control/type")
+async def remote_control_type(body: RemoteTypeBody) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(ble_hid.send_text, body.text)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/remote-control/mouse")
+async def remote_control_mouse(body: RemoteMouseBody) -> dict[str, Any]:
+    try:
+        ble_hid.send_mouse(body.btn, body.dx, body.dy, body.wheel)
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/remote-control/key")
+async def remote_control_key(body: RemoteKeyBody) -> dict[str, Any]:
+    try:
+        ble_hid.send_key(body.mod, body.code)
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/mcp-config")
@@ -591,6 +801,11 @@ async def mcp_config() -> dict[str, Any]:
             {"name": "organize_homescreen", "desc": "Tüm ana ekranı klasörlere ayırıp uygular, otomatik yedek alır."},
             {"name": "list_backups", "desc": "Otomatik ve manuel yedekleri listeler."},
             {"name": "restore_backup", "desc": "Seçilen yedeği geri yükler (öncesinde güvenlik yedeği alır)."},
+            {"name": "get_screen_time", "desc": "Günlük/haftalık Ekran Süresi raporu, kategoriler ve düzen önerilerini getirir."},
+            {"name": "import_screen_time", "desc": "Uygulama kullanım sürelerini (dk) kaydeder ve arayüzü günceller."},
+            {"name": "sync_icloud_screen_time", "desc": "iCloud Drive Kestirmeler (Shortcuts) kullanım günlüğünü yeniden okuyup raporlar."},
+            {"name": "remote_control_action", "desc": "Bluetooth HID üzerinden iPhone'a fiziksel tuş/kısayol (home, spotlight, screenshot, ses vb.) gönderir."},
+            {"name": "remote_control_type", "desc": "Bluetooth HID klavye üzerinden iPhone'a metin yazar."},
         ],
     }
 
@@ -611,7 +826,31 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     try:
         await ws.send_text(json.dumps({"event": "connected", "service": "phon-designer"}))
         while True:
-            await ws.receive_text()
+            raw_msg = await ws.receive_text()
+            try:
+                msg = json.loads(raw_msg)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            mtype = msg.get("type")
+            try:
+                if mtype == "mouse":
+                    ble_hid.send_mouse(
+                        buttons=int(msg.get("btn", 0)),
+                        dx=int(msg.get("dx", 0)),
+                        dy=int(msg.get("dy", 0)),
+                        wheel=int(msg.get("wheel", 0)),
+                    )
+                elif mtype == "key":
+                    ble_hid.send_key(
+                        modifiers=int(msg.get("mod", 0)),
+                        keycode=int(msg.get("code", 0)),
+                    )
+                elif mtype == "action":
+                    ble_hid.send_action(str(msg.get("action", "")))
+            except Exception:
+                pass
     except WebSocketDisconnect:
         hub.disconnect(ws)
     except Exception:
@@ -628,7 +867,8 @@ def main() -> None:
         host=API_HOST,
         port=API_PORT,
         reload=False,
-        log_level="info",
+        # Info-level logs include request URLs, which may carry ?token=
+        log_level="warning",
     )
 
 

@@ -12,8 +12,11 @@ Allows AI agents (Antigravity, Claude Desktop, Codex, Cursor) to:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import sys
 from typing import Any
 
@@ -21,8 +24,10 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 
 from .backup_manager import BackupManager
+from .ble_hid_manager import BleHidManager
 from .ios_bridge import IOSBridge
 from .paths import get_runtime_state_file
+from .screen_time import ScreenTimeStore
 from .layout_engine import (
     analyze_homescreen as engine_analyze,
     compute_diff,
@@ -36,6 +41,8 @@ API_URL = os.environ.get("PHON_DESIGNER_API_URL", "http://127.0.0.1:8765").rstri
 
 backup_manager = BackupManager()
 bridge = IOSBridge(backup_manager=backup_manager)
+screen_time_store = ScreenTimeStore()
+ble_hid = BleHidManager()
 
 mcp = MCPServer(
     name="phon-designer",
@@ -68,6 +75,12 @@ async def _notify_ui(event: str, udid: str | None = None, message: str | None = 
         return
     try:
         async with httpx.AsyncClient(timeout=1.5) as client:
+            # Never hand the token to an unrelated process that grabbed the port.
+            nonce = secrets.token_urlsafe(24)
+            health = await client.get(f"{API_URL}/api/health", params={"nonce": nonce})
+            expected = hmac.new(token.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(str(health.json().get("proof", "")), expected):
+                return
             await client.post(
                 f"{API_URL}/api/internal/notify",
                 headers={"X-Phon-Token": token},
@@ -133,6 +146,14 @@ async def analyze_homescreen(
     raw_state, _, _ = await bridge.get_raw_icon_state(udid=udid, transport=transport)
     apps = await bridge.get_installed_apps(udid=udid, include_system=include_system, transport=transport, raw_state=raw_state)
     analysis = engine_analyze(raw_state, apps)
+    st = screen_time_store.build_report(udid, days=7, apps=apps)
+    if st["total_minutes"] > 0:
+        analysis["screen_time"] = {
+            "total_formatted": st["total_formatted"],
+            "daily_average_formatted": st["daily_average_formatted"],
+            "top_apps": st["top_apps"][:8],
+            "insights": st["insights"],
+        }
     return _json(analysis)
 
 
@@ -291,6 +312,93 @@ async def restore_backup(
     )
     await _notify_ui("layout_updated", udid=udid, message=f"Yedek geri yüklendi: {rec.reason or rec.id}", backup_id=safety.id, summary=diff.summary)
     return _json({"restored_from": rec.model_dump(), "safety_backup": safety.model_dump(), "diff": diff.model_dump(), "status": status})
+
+
+@mcp.tool()
+async def get_screen_time(
+    udid: str,
+    days: int = 7,
+    transport: TransportMode = "auto",
+) -> str:
+    """Get Screen Time usage report (top apps, categories, daily totals, and layout insights)."""
+    try:
+        apps = await bridge.get_installed_apps(udid=udid, include_system=False, transport=transport)
+    except Exception:
+        apps = []
+    report = screen_time_store.build_report(udid, days=days, apps=apps)
+    return _json(report)
+
+
+@mcp.tool()
+async def import_screen_time(
+    udid: str,
+    entries: list[dict[str, Any]],
+    date: str | None = None,
+    transport: TransportMode = "auto",
+) -> str:
+    """Import Screen Time entries into Phon Designer.
+
+    Each entry dict: {"app_name": "YouTube", "bundle_id": optional str, "minutes": 45, "date": optional "YYYY-MM-DD"}.
+    """
+    try:
+        apps = await bridge.get_installed_apps(udid=udid, include_system=False, transport=transport)
+    except Exception:
+        apps = []
+    normalized = []
+    for e in entries:
+        row = dict(e)
+        if date and not row.get("date"):
+            row["date"] = date
+        normalized.append(row)
+    saved = screen_time_store.add_entries(udid, normalized, source="mcp", apps=apps)
+    report = screen_time_store.build_report(udid, days=7, apps=apps)
+    await _notify_ui(
+        "screen_time_updated",
+        udid=udid,
+        message=f"MCP ajanı {len(saved)} Ekran Süresi kaydı ekledi.",
+    )
+    return _json({"saved_count": len(saved), "report": report})
+
+
+@mcp.tool()
+async def sync_icloud_screen_time(
+    udid: str,
+    days: int = 7,
+    transport: TransportMode = "auto",
+) -> str:
+    """Read and return latest Screen Time data synced from iCloud Drive Shortcuts log."""
+    try:
+        apps = await bridge.get_installed_apps(udid=udid, include_system=False, transport=transport)
+    except Exception:
+        apps = []
+    report = screen_time_store.build_report(udid, days=days, apps=apps)
+    await _notify_ui(
+        "screen_time_updated",
+        udid=udid,
+        message="iCloud Kestirmeler Ekran Süresi verisi yenilendi.",
+    )
+    return _json(report)
+
+
+@mcp.tool()
+async def remote_control_action(action: str) -> str:
+    """Send a hardware/system action to a Bluetooth-HID-paired iPhone.
+
+    Supported actions: home, app_switcher, spotlight, screenshot, lock, vol_up, vol_down, mute, play_pause, enter, backspace, escape.
+    """
+    if not ble_hid.status().get("advertising"):
+        await asyncio.to_thread(ble_hid.start)
+    res = await asyncio.to_thread(ble_hid.send_action, action)
+    return _json(res)
+
+
+@mcp.tool()
+async def remote_control_type(text: str) -> str:
+    """Type ASCII text onto a Bluetooth-HID-paired iPhone."""
+    if not ble_hid.status().get("advertising"):
+        await asyncio.to_thread(ble_hid.start)
+    res = await asyncio.to_thread(ble_hid.send_text, text)
+    return _json(res)
 
 
 def main() -> None:

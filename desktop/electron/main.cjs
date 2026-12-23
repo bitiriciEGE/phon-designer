@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, shell } = require('electron');
+const { app, BrowserWindow, desktopCapturer, ipcMain, session, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -47,11 +47,28 @@ function loadExistingRuntimeToken() {
   return null;
 }
 
-function checkHealth() {
+// True only if the process on the port proves it already knows `token`,
+// so the token is never handed to an unrelated process that grabbed the port.
+function checkHealth(token) {
+  if (!token) return Promise.resolve(false);
   return new Promise((resolve) => {
-    const req = http.get(`${BACKEND_URL}/api/health`, { timeout: 1200 }, (res) => {
-      res.resume();
-      resolve(res.statusCode === 200);
+    const nonce = crypto.randomBytes(24).toString('hex');
+    const req = http.get(`${BACKEND_URL}/api/health?nonce=${nonce}`, { timeout: 1200 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body += chunk;
+        if (body.length > 4096) req.destroy();
+      });
+      res.on('close', () => resolve(false));
+      res.on('end', () => {
+        try {
+          const expected = crypto.createHmac('sha256', token).update(nonce).digest('hex');
+          resolve(res.statusCode === 200 && JSON.parse(body).proof === expected);
+        } catch {
+          resolve(false);
+        }
+      });
     });
     req.on('error', () => resolve(false));
     req.on('timeout', () => {
@@ -64,7 +81,7 @@ function checkHealth() {
 async function waitForBackend(timeoutMs = 25000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (await checkHealth()) {
+    if (await checkHealth(sessionToken)) {
       return true;
     }
     await new Promise((r) => setTimeout(r, 400));
@@ -85,12 +102,9 @@ function resolveBackendCommand() {
 }
 
 async function ensureBackendRunning() {
-  const alreadyUp = await checkHealth();
-  if (alreadyUp) {
-    const existingTok = loadExistingRuntimeToken();
-    if (existingTok) {
-      sessionToken = existingTok;
-    }
+  const existingTok = loadExistingRuntimeToken();
+  if (await checkHealth(existingTok)) {
+    sessionToken = existingTok;
     return true;
   }
 
@@ -139,7 +153,7 @@ function stopBackend() {
     const pid = backendProcess.pid;
     try {
       if (process.platform === 'win32' && Number.isInteger(pid) && pid > 0) {
-        spawn('taskkill', ['/pid', String(pid), '/f', '/t'], {
+        spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/pid', String(pid), '/f', '/t'], {
           windowsHide: true,
         });
       } else {
@@ -155,8 +169,12 @@ function stopBackend() {
 
 function isAllowedNavigation(url) {
   const devUrl = process.env.ELECTRON_DEV_URL;
-  if (devUrl && url.startsWith(devUrl)) {
-    return true;
+  try {
+    if (devUrl && new URL(url).origin === new URL(devUrl).origin) {
+      return true;
+    }
+  } catch {
+    return false;
   }
   const allowedFile = pathToFileURL(DIST_INDEX).href;
   return url === allowedFile || url.startsWith(`${allowedFile}#`) || url.startsWith(`${allowedFile}?`);
@@ -165,8 +183,8 @@ function isAllowedNavigation(url) {
 function configureCsp() {
   const devUrl = process.env.ELECTRON_DEV_URL;
   const csp = devUrl
-    ? "default-src 'self' http://localhost:5173 ws://localhost:5173; img-src 'self' data: blob: http://127.0.0.1:8765 http://localhost:5173; connect-src 'self' http://127.0.0.1:8765 ws://127.0.0.1:8765 http://localhost:5173 ws://localhost:5173; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' http://localhost:5173;"
-    : "default-src 'self'; img-src 'self' data: blob: http://127.0.0.1:8765; connect-src 'self' http://127.0.0.1:8765 ws://127.0.0.1:8765; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none';";
+    ? "default-src 'self' http://localhost:5173 ws://localhost:5173; img-src 'self' data: blob: http://127.0.0.1:8765 http://localhost:5173; media-src 'self' blob: mediastream:; connect-src 'self' http://127.0.0.1:8765 ws://127.0.0.1:8765 http://localhost:5173 ws://localhost:5173; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' http://localhost:5173;"
+    : "default-src 'self'; img-src 'self' data: blob: http://127.0.0.1:8765; media-src 'self' blob: mediastream:; connect-src 'self' http://127.0.0.1:8765 ws://127.0.0.1:8765; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none';";
 
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     const responseHeaders = { ...details.responseHeaders };
@@ -235,6 +253,21 @@ ipcMain.handle('phon:open-external', async (_event, url) => {
     return true;
   }
   return false;
+});
+
+ipcMain.handle('phon:list-windows', async () => {
+  try {
+    const sources = await desktopCapturer.getSources({
+      types: ['window'],
+      thumbnailSize: { width: 0, height: 0 },
+      fetchWindowIcons: false,
+    });
+    return sources
+      .filter((s) => s.name && !s.name.includes('Phon Designer'))
+      .map((s) => ({ id: s.id, name: s.name }));
+  } catch {
+    return [];
+  }
 });
 
 // Single-instance lock so double-clicking the shortcut focuses the open window

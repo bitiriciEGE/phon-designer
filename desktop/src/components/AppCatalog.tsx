@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
 import { FolderPlus, Plus, Search, Sparkles } from 'lucide-react';
 import { iconUrl } from '../lib/api';
 import type { AnalysisReport, AppInfo, TransportMode } from '../lib/types';
@@ -28,6 +29,7 @@ export const AppCatalog: React.FC<AppCatalogProps> = ({
   onAutoOrganizePreview,
   busy,
 }) => {
+  const prefersReduced = useReducedMotion();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('Tümü');
@@ -53,35 +55,52 @@ export const AppCatalog: React.FC<AppCatalogProps> = ({
 
   const locationBadge = (app: AppInfo) => {
     if (!app.location) {
-      return <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">App Library</span>;
+      return (
+        <span className="type-caption text-[10px] px-2 py-0.5 rounded-md bg-white/[0.06] text-white/55">
+          App Library
+        </span>
+      );
     }
     if (app.location.zone === 'dock') {
-      return <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/20">Dock</span>;
+      return (
+        <span className="type-caption text-[10px] px-2 py-0.5 rounded-md bg-[#30d158]/16 text-[#66e687]">
+          Dock
+        </span>
+      );
     }
     if (app.location.zone === 'folder') {
       return (
-        <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/20 truncate max-w-[90px]">
+        <span className="type-caption text-[10px] px-2 py-0.5 rounded-md bg-[#5e5ce6]/22 text-[#b4b3ff] truncate max-w-[100px]">
           {app.location.folder_name}
         </span>
       );
     }
     return (
-      <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/20">
+      <span className="type-caption text-[10px] px-2 py-0.5 rounded-md bg-[#0a84ff]/18 text-[#7bc0ff]">
         Sayfa {(app.location.page_index ?? 0) + 1}
       </span>
     );
   };
 
+  const filterTabs: [FilterMode, string][] = [
+    ['all', 'Tümü'],
+    ['homescreen', 'Ana Ekranda'],
+    ['loose', 'Klasörsüz'],
+    ['library', 'App Library'],
+  ];
+
+  const spring = prefersReduced ? { duration: 0.14 } : { type: 'spring' as const, bounce: 0, duration: 0.3 };
+
   return (
-    <div className="flex flex-col h-full bg-zinc-950/60 border border-zinc-800/80 rounded-2xl overflow-hidden">
-      {/* Header & Summary */}
-      <div className="p-4 border-b border-zinc-800/80 flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-2">
+    <div className="apple-panel flex flex-col h-full rounded-[24px] overflow-hidden">
+      {/* Header */}
+      <div className="p-5 pb-4 flex flex-col gap-3.5">
+        <div className="flex items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-zinc-100">Uygulama Kataloğu & Analiz</h2>
-            <p className="text-[11px] text-zinc-400">
+            <h2 className="text-[15px] type-title text-white">Uygulamalar</h2>
+            <p className="type-caption text-white/55 mt-0.5 tabular-nums">
               {analysis
-                ? `${analysis.summary.total_user_apps} kullanıcı app · ${analysis.summary.on_homescreen} ana ekranda · ${analysis.summary.in_app_library} App Library`
+                ? `${analysis.summary.total_user_apps} kullanıcı · ${analysis.summary.on_homescreen} ana ekranda · ${analysis.summary.in_app_library} App Library`
                 : `${apps.length} uygulama`}
             </p>
           </div>
@@ -89,7 +108,7 @@ export const AppCatalog: React.FC<AppCatalogProps> = ({
             type="button"
             onClick={onAutoOrganizePreview}
             disabled={busy || !analysis?.suggested_folders.length}
-            className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 hover:from-sky-400 hover:to-indigo-400 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg shadow-sky-500/20 transition"
+            className="apple-btn-blue rounded-xl px-3.5 py-2 text-xs font-medium flex items-center gap-1.5 disabled:opacity-40 shrink-0"
           >
             <Sparkles className="w-3.5 h-3.5" />
             Otomatik Kategorile
@@ -98,42 +117,46 @@ export const AppCatalog: React.FC<AppCatalogProps> = ({
 
         {/* Search */}
         <div className="relative">
-          <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+          <Search className="w-3.5 h-3.5 text-white/40 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Uygulama adı veya bundle ID ara..."
-            className="w-full bg-zinc-900 border border-zinc-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-sky-500/60"
+            placeholder="Uygulama veya bundle ID ara…"
+            className="apple-input w-full rounded-xl pl-9 pr-3.5 py-2 text-xs placeholder:text-white/35"
           />
         </div>
 
-        {/* Filter Chips */}
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {(
-            [
-              ['all', 'Tümü'],
-              ['homescreen', 'Ana Ekranda'],
-              ['loose', 'Klasörsüz'],
-              ['library', 'App Library'],
-            ] as [FilterMode, string][]
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setFilter(key)}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition ${
-                filter === key
-                  ? 'bg-zinc-100 text-zinc-950'
-                  : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200 border border-zinc-800'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
+        {/* Interruptible Sliding Filter Control + Category Select */}
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="apple-segmented rounded-xl p-0.5 flex items-center gap-0.5">
+            {filterTabs.map(([key, label]) => {
+              const active = filter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setFilter(key)}
+                  className={`relative px-2.5 py-1 rounded-[9px] text-[11px] font-medium transition-colors select-none ${
+                    active ? 'text-white' : 'text-white/55 hover:text-white/85'
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="catalog-filter-thumb"
+                      transition={spring}
+                      className="absolute inset-0 rounded-[9px] apple-segmented-thumb"
+                    />
+                  )}
+                  <span className="relative z-10">{label}</span>
+                </button>
+              );
+            })}
+          </div>
           <select
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
-            className="ml-auto bg-zinc-900 border border-zinc-800 rounded-lg px-2 py-1 text-[11px] text-zinc-300 outline-none"
+            aria-label="Kategori filtresi"
+            className="ml-auto apple-input rounded-xl px-3 py-1.5 text-[11px] cursor-pointer"
           >
             {categories.map((c) => (
               <option key={c} value={c}>
@@ -144,40 +167,40 @@ export const AppCatalog: React.FC<AppCatalogProps> = ({
         </div>
       </div>
 
-      {/* App List */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
+      {/* §12 Scroll edge fade mask instead of hard divider */}
+      <div className="flex-1 overflow-y-auto scroll-fade-y px-4 py-2 space-y-1.5">
         {filtered.length === 0 ? (
-          <div className="py-12 text-center text-xs text-zinc-500">Eşleşen uygulama bulunamadı.</div>
+          <div className="py-12 text-center text-xs text-white/45">Eşleşen uygulama bulunamadı.</div>
         ) : (
           filtered.map((app) => (
             <div
               key={app.bundle_id}
-              className="flex items-center gap-3 p-2 rounded-xl bg-zinc-900/60 hover:bg-zinc-900 border border-zinc-800/60 transition group"
+              className="apple-row rounded-xl p-2.5 flex items-center gap-3 group"
             >
               <img
                 src={iconUrl(udid, app.bundle_id, transport)}
                 alt={app.display_name}
-                className="w-9 h-9 rounded-[9px] object-cover bg-zinc-800 shrink-0"
+                className="w-9 h-9 rounded-[10px] object-cover bg-white/5 ios-icon-shadow shrink-0"
                 loading="lazy"
               />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-xs font-medium text-zinc-100 truncate">{app.display_name}</span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[12.5px] font-medium text-white truncate">{app.display_name}</span>
                   {locationBadge(app)}
                 </div>
-                <div className="flex items-center gap-2 text-[10px] text-zinc-500 truncate">
-                  <span className="text-zinc-400">{app.category}</span>
+                <div className="flex items-center gap-1.5 text-[10.5px] text-white/42 truncate mt-0.5">
+                  <span className="text-white/62">{app.category}</span>
                   <span>·</span>
                   <span className="truncate">{app.bundle_id}</span>
                 </div>
               </div>
-              <div className="flex items-center gap-1 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0">
                 {activeFolderOpen && (
                   <button
                     type="button"
                     onClick={() => onAddAppToOpenFolder(app)}
                     title="Açık klasöre ekle"
-                    className="p-1.5 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 hover:bg-indigo-500 hover:text-white transition"
+                    className="w-8 h-8 rounded-lg apple-btn-blue flex items-center justify-center"
                   >
                     <FolderPlus className="w-3.5 h-3.5" />
                   </button>
@@ -186,7 +209,7 @@ export const AppCatalog: React.FC<AppCatalogProps> = ({
                   type="button"
                   onClick={() => onAddAppToPage(app)}
                   title="Aktif sayfaya ekle"
-                  className="p-1.5 rounded-lg bg-zinc-800 hover:bg-sky-500 text-zinc-300 hover:text-zinc-950 transition"
+                  className="w-8 h-8 rounded-lg apple-btn flex items-center justify-center"
                 >
                   <Plus className="w-3.5 h-3.5" />
                 </button>
@@ -198,17 +221,17 @@ export const AppCatalog: React.FC<AppCatalogProps> = ({
 
       {/* Suggested Folders Footer */}
       {analysis && analysis.suggested_folders.length > 0 && (
-        <div className="p-3 border-t border-zinc-800/80 bg-zinc-900/40">
-          <div className="text-[10.5px] font-medium text-zinc-400 mb-2">
+        <div className="px-5 py-3 border-t border-white/[0.06] bg-black/15">
+          <div className="type-caption text-[10.5px] text-white/48 mb-1.5">
             Önerilen Klasörler ({analysis.suggested_folders.length})
           </div>
           <div className="flex gap-1.5 flex-wrap">
-            {analysis.suggested_folders.slice(0, 7).map((sf) => (
+            {analysis.suggested_folders.slice(0, 8).map((sf) => (
               <span
                 key={sf.name}
-                className="text-[10.5px] px-2 py-0.5 rounded-full bg-zinc-800 border border-zinc-700/70 text-zinc-300"
+                className="type-caption text-[10.5px] px-2.5 py-0.5 rounded-lg bg-white/[0.06] text-white/80 tabular-nums"
               >
-                {sf.name} <span className="text-zinc-500">({sf.app_count})</span>
+                {sf.name} <span className="text-white/45">({sf.app_count})</span>
               </span>
             ))}
           </div>
