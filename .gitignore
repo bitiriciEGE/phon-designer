@@ -1,0 +1,41 @@
+# Python / virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+backend/build/
+backend/dist/
+
+# Node / Electron / build artifacts
+desktop/node_modules/
+desktop/dist/
+desktop/release/
+desktop/backend-dist/
+
+# Local caches & temporary build folders
+.cache/
+_SILINECEK/
+*.spec
+
+# Private local device backups & personal context
+backups/*.json
+KONTEKST.md
+
+# Local optional tools & secrets
+tools/uxplay/*.exe
+tools/uxplay/*.dll
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+
+# OS / IDE noise
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.log
